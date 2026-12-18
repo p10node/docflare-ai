@@ -5,7 +5,7 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { EMBEDDING_DIMENSIONS } from '../src/services/ai';
+import { EMBEDDING_DIMENSIONS, resetUnavailableChatModels } from '../src/services/ai';
 import type { Env } from '../src/types';
 
 const MIGRATIONS_DIR = join(import.meta.dir, '..', 'migrations');
@@ -85,13 +85,16 @@ export function createAi(handler?: AiHandler) {
       if (Array.isArray(inputs.text)) {
         return { data: inputs.text.map(() => new Array(EMBEDDING_DIMENSIONS).fill(0.01)) };
       }
-      return { response: 'test answer' };
+      // Chat models (Gemma 4, GLM) answer in the OpenAI shape.
+      return { choices: [{ message: { content: 'test answer' } }] };
     },
   };
   return { ai: ai as unknown as Ai, state };
 }
 
 export function createEnv(overrides: Partial<Env> = {}) {
+  // Chat models marked retired live in module state; every test starts from a fresh "isolate".
+  resetUnavailableChatModels();
   const { d1, sqlite } = createTestDb();
   const vectorize = createVectorIndex();
   const ai = createAi();

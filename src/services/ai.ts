@@ -9,8 +9,20 @@ import type { ChatMessage, RetrievedChunk, Source } from '../types';
  * Changing it requires a Vectorize index with EMBEDDING_DIMENSIONS dimensions and a re-crawl of every site.
  */
 export const EMBEDDING_MODEL = '@cf/baai/bge-m3';
-// `@cf/meta/llama-3.1-8b-instruct` was deprecated by Cloudflare on 2026-05-30 (AiError 5028); the fp8 build is the drop-in.
-export const CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8';
+/**
+ * Chat models, tried in order; the CHAT_MODELS var overrides this list. Cloudflare retires Workers AI
+ * models on short notice (`llama-3.1-8b-instruct` on 2026-05-30, its fp8 build on 2026-11-20, both
+ * AiError 5028). When a model is retired, the next one in the list answers and `chat.model_unavailable`
+ * is logged, so a retirement shows up as a warning in the logs, not as a chat outage.
+ *
+ * - Gemma 4 26B-A4B: mixture of experts with ~4B active parameters, 256k context, multilingual,
+ *   $0.10 / $0.30 per M input / output tokens. Cloudflare's suggested replacement for the retired Llama 3 models.
+ * - GLM 4.7 Flash (fallback): another vendor and release cycle, so it is unlikely to be retired with
+ *   Gemma; 131k context, $0.06 / $0.40 per M tokens.
+ *
+ * Both take OpenAI-style `messages` and return `choices`. Both are on the Workers Free plan.
+ */
+export const DEFAULT_CHAT_MODELS: readonly string[] = ['@cf/google/gemma-4-26b-a4b-it', '@cf/zai-org/glm-4.7-flash'];
 /** Cross-encoder used to re-order the vector-search candidates before they reach the LLM. */
 export const RERANK_MODEL = '@cf/baai/bge-reranker-base';
 export const EMBEDDING_DIMENSIONS = 1024;
@@ -22,7 +34,10 @@ const RERANK_MAX_CHARS = 2000;
 /** Generation settings tuned for factual, grounded answers. */
 const MAX_OUTPUT_TOKENS = 768;
 const TEMPERATURE = 0.2;
-/** Keep the prompt well inside the model's ~8k token context window. */
+/**
+ * History budget. The chat models read 128k+ tokens; this limit is about cost, since input tokens are
+ * billed and the history is sent again with every question.
+ */
 const MAX_HISTORY_TURNS = 6;
 const MAX_HISTORY_CHARS = 1500;
 /**
@@ -40,7 +55,7 @@ type EmbeddingOutput = { shape?: number[]; data?: number[][] };
 /**
  * Text generation output. Llama-family models return `{ response }`; OpenAI-compatible models
  * (GLM, Gemma 4, gpt-oss, ...) return `{ choices: [{ message: { content } }] }` and stream
- * `{ choices: [{ delta: { content } }] }`. Both shapes are accepted so CHAT_MODEL can be swapped.
+ * `{ choices: [{ delta: { content } }] }`. Both shapes are accepted so CHAT_MODELS can be changed.
  */
 type TextGenerationOutput = {
   response?: string;
@@ -72,6 +87,16 @@ function isRateLimitError(err: unknown): boolean {
 function wrapAiError(err: unknown): never {
   if (isRateLimitError(err)) throw new AiRateLimitError();
   throw err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * The model itself is gone: 5028 (deprecated / retired, e.g. "5028: @cf/... was deprecated on ...")
+ * or 5007 (no such model, e.g. a mistyped CHAT_MODELS entry). Retrying the same model cannot help,
+ * but another model can.
+ */
+export function isModelUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b5028\b|\b5007\b|no such model|was (deprecated|retired)/i.test(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -232,49 +257,84 @@ export function buildRagMessages(
 // Generation
 // ---------------------------------------------------------------------------
 
-/** Generate a complete answer (non-streaming). */
-export async function generateAnswer(
-  ai: Ai,
-  messages: Array<{ role: string; content: string }>,
-): Promise<string> {
-  const runner = ai as unknown as AiRunner;
-  try {
-    const output = (await runner.run(CHAT_MODEL, {
-      messages,
-      max_tokens: MAX_OUTPUT_TOKENS,
-      temperature: TEMPERATURE,
-    })) as TextGenerationOutput;
-    return outputText(output).trim();
-  } catch (err) {
-    wrapAiError(err);
-  }
+type ChatMessages = Array<{ role: string; content: string }>;
+
+/**
+ * Chat models Workers AI reported as retired or unknown. They are skipped for the rest of this
+ * isolate's life, so after a retirement each question makes one model call, not one failed call plus one.
+ */
+const unavailableChatModels = new Set<string>();
+
+/** Forget which chat models were marked unavailable (tests; a fresh isolate starts empty anyway). */
+export function resetUnavailableChatModels(): void {
+  unavailableChatModels.clear();
+}
+
+function chatInputs(messages: ChatMessages, stream: boolean): Record<string, unknown> {
+  return {
+    messages,
+    max_tokens: MAX_OUTPUT_TOKENS,
+    temperature: TEMPERATURE,
+    // Gemma 4 and GLM 4.7 reason before answering unless told not to (`enable_thinking` defaults to
+    // true). For a short answer from retrieved excerpts, reasoning adds latency and output tokens (the
+    // most expensive kind), and it can use up max_tokens before any answer text is written. Measured on
+    // Gemma 4 with one Vietnamese RAG question (2026-12-18): thinking off gave 126 output tokens in 2.6 s
+    // (7 neurons); thinking on gave 745 of the 768 allowed in 13.4 s (24 neurons).
+    chat_template_kwargs: { enable_thinking: false },
+    ...(stream ? { stream: true } : {}),
+  };
 }
 
 /**
- * Generate an answer as a stream. Workers AI returns Server-Sent Events of the form
- * `data: {"response":"token"}` terminated by `data: [DONE]`.
+ * Run the first chat model that still exists. Only "model gone" errors move on to the next model.
+ * A rate limit or a bad input would fail the same way on every model, so those errors are thrown at once.
+ */
+async function runChat(ai: Ai, models: readonly string[], inputs: Record<string, unknown>): Promise<unknown> {
+  const runner = ai as unknown as AiRunner;
+  const live = models.filter((model) => !unavailableChatModels.has(model));
+  // If every model was marked unavailable, try them all again instead of failing without a call.
+  const order = live.length > 0 ? live : models;
+  let lastError: unknown = new Error('No chat model configured');
+  for (const model of order) {
+    try {
+      return await runner.run(model, inputs);
+    } catch (err) {
+      if (!isModelUnavailableError(err)) wrapAiError(err);
+      unavailableChatModels.add(model);
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(JSON.stringify({ event: 'chat.model_unavailable', model, message }));
+      lastError = err;
+    }
+  }
+  wrapAiError(lastError);
+}
+
+/** Generate a complete answer (non-streaming). */
+export async function generateAnswer(
+  ai: Ai,
+  messages: ChatMessages,
+  models: readonly string[] = DEFAULT_CHAT_MODELS,
+): Promise<string> {
+  const output = (await runChat(ai, models, chatInputs(messages, false))) as TextGenerationOutput;
+  return outputText(output).trim();
+}
+
+/**
+ * Generate an answer as a stream of Server-Sent Events terminated by `data: [DONE]`: Llama-style
+ * `data: {"response":"token"}` or OpenAI-style `data: {"choices":[{"delta":{"content":"token"}}]}`.
  */
 export async function generateAnswerStream(
   ai: Ai,
-  messages: Array<{ role: string; content: string }>,
+  messages: ChatMessages,
+  models: readonly string[] = DEFAULT_CHAT_MODELS,
 ): Promise<ReadableStream<Uint8Array>> {
-  const runner = ai as unknown as AiRunner;
-  try {
-    const output = await runner.run(CHAT_MODEL, {
-      messages,
-      max_tokens: MAX_OUTPUT_TOKENS,
-      temperature: TEMPERATURE,
-      stream: true,
-    });
-    if (!(output instanceof ReadableStream)) {
-      // Some environments ignore `stream: true`; fall back to a one-shot stream.
-      const text = outputText(output as TextGenerationOutput).trim();
-      return textToWorkersAiStream(text);
-    }
-    return output as ReadableStream<Uint8Array>;
-  } catch (err) {
-    wrapAiError(err);
+  const output = await runChat(ai, models, chatInputs(messages, true));
+  if (!(output instanceof ReadableStream)) {
+    // Some environments ignore `stream: true`; fall back to a one-shot stream.
+    const text = outputText(output as TextGenerationOutput).trim();
+    return textToWorkersAiStream(text);
   }
+  return output as ReadableStream<Uint8Array>;
 }
 
 /** Wrap a plain string into the same SSE shape Workers AI emits, for uniform downstream handling. */

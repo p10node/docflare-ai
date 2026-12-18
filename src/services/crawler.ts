@@ -390,7 +390,7 @@ export async function extractPage(url: string, allowedHost?: string): Promise<Ex
  * Cheap upper-bound token estimate, calibrated on BERT WordPiece counts for English, Vietnamese and
  * code: ~4.5 chars per token for ASCII letters/digits/spaces, ~0.7 for ASCII punctuation, and one
  * token per non-ASCII character (accented letters and CJK are split into word pieces). bge-m3's and
- * Llama's tokenizers handle accented and CJK text more efficiently, so the estimate errs on the high
+ * the chat models' tokenizers handle accented and CJK text more efficiently, so the estimate errs on the high
  * side there: Vietnamese/CJK chunks come out somewhat shorter than English ones, never longer.
  */
 export function estimateTokens(text: string): number {

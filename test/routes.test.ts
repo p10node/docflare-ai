@@ -2,7 +2,7 @@
  * HTTP routes through the real Hono app with test bindings: admin token policy, site registration,
  * chat abuse guards and error redaction.
  */
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import worker from '../src/index';
 import type { Env } from '../src/types';
 import { createCtx, createEnv, mockFetch, sitemapResponse } from './helpers';
@@ -116,6 +116,50 @@ describe('POST /api/chat', () => {
     const answered = await call(env, `${REMOTE}/api/chat`, chat('docs'));
     expect(answered.res.status).toBe(200);
     expect(typeof answered.body.answer).toBe('string');
+  });
+
+  /** Make retrieval return one chunk, so the question reaches the chat model. */
+  const withContext = (env: Env) => {
+    env.VECTOR_INDEX = {
+      query: async () => ({
+        count: 1,
+        matches: [{ id: 'p1#0', score: 0.9, metadata: { url: 'https://docs.example.com/deploy', title: 'Deploy', text: 'Run bun run deploy.' } }],
+      }),
+    } as unknown as VectorizeIndex;
+  };
+
+  test('/api/health lists the configured chat model and its fallbacks', async () => {
+    const { env } = createEnv({ CHAT_MODELS: ' @cf/x/one , @cf/x/two,@cf/x/one ' });
+    const { body } = await call(env, `${REMOTE}/api/health`);
+    expect(body.models).toMatchObject({ chat: '@cf/x/one', chatFallbacks: ['@cf/x/two'] });
+
+    const defaults = await call(createEnv().env, `${REMOTE}/api/health`);
+    expect(defaults.body.models).toMatchObject({
+      chat: '@cf/google/gemma-4-26b-a4b-it',
+      chatFallbacks: ['@cf/zai-org/glm-4.7-flash'],
+    });
+  });
+
+  test('a retired chat model falls back to the next CHAT_MODELS entry', async () => {
+    const { env, sqlite, ai } = createEnv({ CHAT_MODELS: '@cf/x/retired,@cf/x/current' });
+    addSite(sqlite);
+    withContext(env);
+    const chatCalls: string[] = [];
+    ai.state.handler = (model, inputs) => {
+      if (Array.isArray(inputs.text)) return { data: inputs.text.map(() => new Array(1024).fill(0.01)) };
+      chatCalls.push(model);
+      if (model === '@cf/x/retired') throw Object.assign(new Error(`5028: ${model} was deprecated`), { name: 'AiError' });
+      return { choices: [{ message: { content: 'Run `bun run deploy`.' } }] };
+    };
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { res, body } = await call(env, `${REMOTE}/api/chat`, chat('docs'));
+      expect(res.status).toBe(200);
+      expect(body.answer).toBe('Run `bun run deploy`.');
+      expect(chatCalls).toEqual(['@cf/x/retired', '@cf/x/current']);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('Workers AI errors are logged, not returned to the public client', async () => {

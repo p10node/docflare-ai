@@ -25,6 +25,8 @@ export interface Env {
   TOP_K?: string;
   /** "false" disables the reranking stage (default on). */
   RERANK?: string;
+  /** Comma-separated Workers AI chat models, tried in order when one is retired (default DEFAULT_CHAT_MODELS). */
+  CHAT_MODELS?: string;
   /** Max answered questions per site in a rolling 24 hours ("0" = unlimited). */
   DAILY_CHAT_LIMIT?: string;
   /** Days of chat log kept in the `queries` table ("0" = keep forever). */
@@ -43,6 +45,8 @@ export interface AppConfig {
   topK: number;
   /** Rerank vector-search candidates with a cross-encoder before prompting. */
   rerank: boolean;
+  /** Chat models in order of preference; never empty. */
+  chatModels: readonly string[];
   allowedOrigins: string[];
   /** 0 = unlimited. */
   dailyChatLimit: number;

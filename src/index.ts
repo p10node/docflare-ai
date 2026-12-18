@@ -18,7 +18,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { Db, emptyProgress, type SiteRow } from './db/schema';
 import {
   AiRateLimitError,
-  CHAT_MODEL,
+  DEFAULT_CHAT_MODELS,
   EMBEDDING_MODEL,
   RERANK_MODEL,
   buildRagMessages,
@@ -79,12 +79,19 @@ function boolVar(value: string | undefined, fallback: boolean): boolean {
   return !['0', 'false', 'no', 'off'].includes(v);
 }
 
+/** Comma-separated model ids; empty or unset means the built-in list. */
+function modelListVar(value: string | undefined, fallback: readonly string[]): readonly string[] {
+  const models = [...new Set((value ?? '').split(',').map((m) => m.trim()).filter(Boolean))];
+  return models.length > 0 ? models : fallback;
+}
+
 function loadConfig(env: Env): AppConfig {
   return {
     maxPages: intVar(env.MAX_PAGES, 200, 1, 5000),
     indexBatchSize: intVar(env.INDEX_BATCH_SIZE, 3, 1, 50),
     topK: intVar(env.TOP_K, 4, 1, 20),
     rerank: boolVar(env.RERANK, true),
+    chatModels: modelListVar(env.CHAT_MODELS, DEFAULT_CHAT_MODELS),
     allowedOrigins: parseAllowedOrigins(env.ALLOWED_ORIGINS),
     dailyChatLimit: intVar(env.DAILY_CHAT_LIMIT, 250, 0, 1_000_000),
     queryRetentionDays: intVar(env.QUERY_RETENTION_DAYS, 90, 0, 36_500),
@@ -225,14 +232,16 @@ app.onError((err, c) => {
 
 app.notFound((c) => c.json({ error: 'Not found', code: 'not_found' }, 404));
 
-app.get('/api/health', (c) =>
-  c.json({
+app.get('/api/health', (c) => {
+  const config = loadConfig(c.env);
+  const [chat, ...chatFallbacks] = config.chatModels;
+  return c.json({
     ok: true,
     service: 'docflare-ai',
-    models: { embedding: EMBEDDING_MODEL, chat: CHAT_MODEL, rerank: loadConfig(c.env).rerank ? RERANK_MODEL : null },
+    models: { embedding: EMBEDDING_MODEL, chat, chatFallbacks, rerank: config.rerank ? RERANK_MODEL : null },
     time: new Date().toISOString(),
-  }),
-);
+  });
+});
 
 /**
  * Widget script. In production the static-assets layer usually serves this before the Worker
@@ -402,7 +411,7 @@ app.post('/api/chat', async (c) => {
     const aiStream =
       chunks.length === 0
         ? textToWorkersAiStream(NO_CONTEXT_ANSWER)
-        : await generateAnswerStream(c.env.AI, buildRagMessages(question, chunks, history, site.domain));
+        : await generateAnswerStream(c.env.AI, buildRagMessages(question, chunks, history, site.domain), config.chatModels);
 
     const { stream, finished } = buildChatStream(id, sources, aiStream, persist);
     c.executionCtx.waitUntil(finished);
@@ -421,7 +430,7 @@ app.post('/api/chat', async (c) => {
   const answer =
     chunks.length === 0
       ? NO_CONTEXT_ANSWER
-      : await generateAnswer(c.env.AI, buildRagMessages(question, chunks, history, site.domain));
+      : await generateAnswer(c.env.AI, buildRagMessages(question, chunks, history, site.domain), config.chatModels);
 
   c.executionCtx.waitUntil(persist(answer));
   const response: ChatResponse = { id, answer, sources };

@@ -31,7 +31,7 @@ Hosted "chat with your docs" widgets (Chatbase, CustomGPT, Mendable, ...) charge
 | Piece               | Cloudflare service                                                          | Free tier (at time of writing)         |
 |---------------------|-----------------------------------------------------------------------------|----------------------------------------|
 | API / crawler       | **Workers** + Hono                                                          | 100k requests/day                      |
-| Embeddings + LLM    | **Workers AI** (`bge-m3`, `bge-reranker-base`, `llama-3.1-8b-instruct-fp8`) | 10k neurons/day                        |
+| Embeddings + LLM    | **Workers AI** (`bge-m3`, `bge-reranker-base`, `gemma-4-26b-a4b-it`)        | 10k neurons/day                        |
 | Vector search       | **Vectorize** (1024-dim, cosine)                                            | 5M stored dims, 30M queried dims/month |
 | Metadata + chat log | **D1** (SQLite)                                                             | 5 GB, 5M reads/day                     |
 | Background indexing | **Cron Triggers**                                                           | included                               |
@@ -65,7 +65,7 @@ flowchart LR
     subgraph CF["Cloudflare (free tier)"]
         direction TB
         API["Worker + Hono<br/>src/index.ts"]
-        AI["Workers AI<br/>bge-m3<br/>bge-reranker-base<br/>llama-3.1-8b-instruct-fp8"]
+        AI["Workers AI<br/>bge-m3<br/>bge-reranker-base<br/>gemma-4-26b-a4b-it"]
         VX["Vectorize<br/>1024-dim cosine<br/>namespace = siteId"]
         D1["D1<br/>sites / pages / queries"]
         CRON["Cron trigger<br/>every minute"]
@@ -88,7 +88,7 @@ flowchart LR
 
 **Indexing**: `POST /api/sites/index` reads the sitemap and queues every HTML URL in D1. A cron trigger (or repeated calls to `/process`) then crawls a few pages per invocation: extract text, chunk, embed, upsert to Vectorize, mark the page indexed.
 
-**Chat**: the widget sends the question; the Worker embeds it, pulls the 20 closest chunks from the site's namespace, reranks them with a cross-encoder, keeps the top-K (max 2 per page), builds a grounded prompt, streams Llama 3.1's answer back as SSE and logs the exchange in D1.
+**Chat**: the widget sends the question; the Worker embeds it, pulls the 20 closest chunks from the site's namespace, reranks them with a cross-encoder, keeps the top-K (max 2 per page), builds a grounded prompt, streams the chat model's answer (Gemma 4 by default) back as SSE and logs the exchange in D1.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for the endpoints.
 
@@ -277,15 +277,16 @@ The `Origin` check only binds browsers, so `/api/chat` is also rate-limited: eac
 
 Non-secret settings live in the `[vars]` section of `wrangler.toml`:
 
-| Variable               | Default | Purpose                                                                                                                  |
-|------------------------|---------|--------------------------------------------------------------------------------------------------------------------------|
-| `MAX_PAGES`            | `200`   | Max URLs taken from a sitemap per indexing run.                                                                          |
-| `INDEX_BATCH_SIZE`     | `3`     | Pages crawled + embedded per cron tick or `/process` call. Raise to 10-20 on the Workers Paid plan.                      |
-| `TOP_K`                | `4`     | Chunks handed to the LLM per question (max 20).                                                                          |
-| `RERANK`               | `true`  | Rerank the 20 best vector matches with `@cf/baai/bge-reranker-base` before picking `TOP_K`. `false` = vector order only. |
-| `ALLOWED_ORIGINS`      | `""`    | Comma-separated extra origins allowed to call `/api/chat` for any site. `*` allows everything.                           |
-| `DAILY_CHAT_LIMIT`     | `250`   | Max answered questions per site in a rolling 24 hours. `0` = unlimited.                                                  |
-| `QUERY_RETENTION_DAYS` | `90`    | Days of chat log kept in the `queries` table; older rows are deleted hourly by the cron trigger. `0` = keep forever.     |
+| Variable               | Default                | Purpose                                                                                                                                                                                                                                              |
+|------------------------|------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `MAX_PAGES`            | `200`                  | Max URLs taken from a sitemap per indexing run.                                                                                                                                                                                                      |
+| `INDEX_BATCH_SIZE`     | `3`                    | Pages crawled + embedded per cron tick or `/process` call. Raise to 10-20 on the Workers Paid plan.                                                                                                                                                  |
+| `TOP_K`                | `4`                    | Chunks handed to the LLM per question (max 20).                                                                                                                                                                                                      |
+| `RERANK`               | `true`                 | Rerank the 20 best vector matches with `@cf/baai/bge-reranker-base` before picking `TOP_K`. `false` = vector order only.                                                                                                                             |
+| `CHAT_MODELS`          | Gemma 4, GLM 4.7 Flash | Chat models, comma-separated, tried in order (default `@cf/google/gemma-4-26b-a4b-it,@cf/zai-org/glm-4.7-flash`). A retired (`5028`) or unknown (`5007`) model is skipped and logged as `chat.model_unavailable`; other errors are returned at once. |
+| `ALLOWED_ORIGINS`      | `""`                   | Comma-separated extra origins allowed to call `/api/chat` for any site. `*` allows everything.                                                                                                                                                       |
+| `DAILY_CHAT_LIMIT`     | `250`                  | Max answered questions per site in a rolling 24 hours. `0` = unlimited.                                                                                                                                                                              |
+| `QUERY_RETENTION_DAYS` | `90`                   | Days of chat log kept in the `queries` table; older rows are deleted hourly by the cron trigger. `0` = keep forever.                                                                                                                                 |
 
 The per-client burst limit is the `CHAT_RATE_LIMITER` binding (`[[ratelimits]]`, 20 requests / 60 s per site and client IP). Change `simple.limit` there; `namespace_id` must be unique among the rate limiters in your account.
 
@@ -295,7 +296,9 @@ Secrets (set with `bunx wrangler secret put NAME`):
 |---------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `ADMIN_TOKEN` | Bearer token for `/api/sites/*`. Required; management routes return `503` until it is set to a value of at least 16 characters (the `.dev.vars.example` value only works on localhost). |
 
-Want a bigger model or a different embedding size? Change `CHAT_MODEL` / `EMBEDDING_MODEL` + `EMBEDDING_DIMENSIONS` in `src/services/ai.ts`, create a Vectorize index with the matching dimensions and re-crawl every site. `@cf/baai/bge-small-en-v1.5` (384 dims, English only) fits ~2.7x more chunks in the free Vectorize storage.
+Want a different chat model? Edit `CHAT_MODELS` in `wrangler.toml` and deploy; no re-index is needed. Cloudflare retires Workers AI models every few months (`llama-3.1-8b-instruct` on 2026-05-30, `llama-3.1-8b-instruct-fp8` on 2026-11-20), so keep at least two models from different vendors in the list. A `chat.model_unavailable` line in the logs means the first one is gone and it is time to replace it. Every call sends `chat_template_kwargs: { enable_thinking: false }`, because Gemma 4 and GLM reason before answering by default, which costs output tokens and latency without helping short answers grounded in excerpts.
+
+Want a different embedding size? Change `EMBEDDING_MODEL` + `EMBEDDING_DIMENSIONS` in `src/services/ai.ts`, create a Vectorize index with the matching dimensions and re-crawl every site. `@cf/baai/bge-small-en-v1.5` (384 dims, English only) fits ~2.7x more chunks in the free Vectorize storage.
 
 ## Local development
 
@@ -319,7 +322,7 @@ Notes:
 
 | Method   | Path                         | Auth         | Description                                      |
 |----------|------------------------------|--------------|--------------------------------------------------|
-| `GET`    | `/api/health`                | none         | Liveness + model names.                          |
+| `GET`    | `/api/health`                | none         | Liveness + model names (chat model + fallbacks). |
 | `POST`   | `/api/sites/index`           | admin        | Register a site and queue its sitemap URLs.      |
 | `POST`   | `/api/sites/:siteId/process` | admin        | Crawl and embed the next batch of pending pages. |
 | `GET`    | `/api/sites/:siteId/status`  | admin        | Indexing progress.                               |
@@ -331,10 +334,10 @@ Full request/response shapes, the SSE protocol and an OpenAPI document are in [d
 
 ## Staying inside the free tier
 
-Rough budget for a typical documentation site, based on Cloudflare pricing as of 2026-10-01 (check the [Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/), [Vectorize](https://developers.cloudflare.com/vectorize/platform/pricing/), [D1](https://developers.cloudflare.com/d1/platform/pricing/) and [Workers](https://developers.cloudflare.com/workers/platform/pricing/) pricing pages for up-to-date numbers):
+Rough budget for a typical documentation site, based on Cloudflare pricing as of 2026-12 (check the [Workers AI](https://developers.cloudflare.com/workers-ai/platform/pricing/), [Vectorize](https://developers.cloudflare.com/vectorize/platform/pricing/), [D1](https://developers.cloudflare.com/d1/platform/pricing/) and [Workers](https://developers.cloudflare.com/workers/platform/pricing/) pricing pages for up-to-date numbers):
 
 - **Indexing**: `bge-m3` costs 1,075 neurons per million input tokens, i.e. under 1 neuron per page. A 1,000-page crawl fits comfortably in a day's free quota.
-- **Chat**: one answered question costs roughly **30-70 neurons**: the prompt is 1.5k-3.5k tokens (system prompt + `TOP_K=4` chunks of ~350 tokens + conversation history) at 13,778 neurons/M, the answer is 300-768 tokens at 26,128 neurons/M, the query embedding is negligible and reranking 20 candidates (~6k tokens at 283 neurons/M) costs about 2 neurons. With 10k free neurons/day that is on the order of **120-280 answered questions per day** for free. Questions with no relevant context never hit the LLM and cost ~0.
+- **Chat**: one answered question costs roughly **25-55 neurons** with Gemma 4: the prompt is 1.5k-3.5k tokens (system prompt + `TOP_K=4` chunks of ~350 tokens + conversation history) at 9,091 neurons/M ($0.10/M), the answer is 300-768 tokens at 27,273 neurons/M ($0.30/M), the query embedding is negligible and reranking 20 candidates (~6k tokens at 283 neurons/M) costs about 2 neurons. With 10k free neurons/day that is on the order of **180-400 answered questions per day** for free. Questions with no relevant context never hit the LLM and cost ~0.
 - **Vectorize**: 5M free stored dimensions / 1024 ≈ 4,900 chunks ≈ 400-900 pages across all sites (section-aware chunks are smaller and more numerous than fixed 500-token blocks). Queried dimensions are counted as (questions + stored vectors) × 1024 per month, so even a full free index leaves room for ~24,000 questions/month (~800/day), more than the Workers AI quota answers anyway. This storage is the price of multilingual search: the English-only `bge-small-en-v1.5` (384 dims) fits ~13,000 chunks.
 - **D1 and Workers requests**: one chat is 1 site read, an index count of the site's last-24-hour questions (at most `DAILY_CHAT_LIMIT` rows read) and 1 row written; the per-minute cron adds ~1.4k reads/day. Both are orders of magnitude below the free limits.
 - **CPU time**: the Workers Free plan allows 10 ms CPU per invocation. Crawling is I/O bound and `HTMLRewriter` is native, so a batch of 3 pages stays under the limit; on the Paid plan raise `INDEX_BATCH_SIZE`.
@@ -345,18 +348,18 @@ Workers AI is the only piece you will outgrow. Past the daily neuron allowance t
 
 | Questions / day | Plan | Workers AI | Total / month (approx.) |
 |-----------------|------|------------|-------------------------|
-| up to ~280      | Free | $0         | **$0**                  |
-| 1,000           | Paid | $9-24      | **$14-29**              |
-| 5,000           | Paid | $56-132    | **$61-137**             |
+| up to ~180-400  | Free | $0         | **$0**                  |
+| 1,000           | Paid | $5-15      | **$10-20**              |
+| 5,000           | Paid | $38-87     | **$43-92**              |
 
-That is about $0.0004-0.0009 per question beyond the free allowance. The spread comes from how long the retrieved chunks, the history and the answers are.
+That is about $0.0003-0.0006 per question beyond the free allowance. The spread comes from how long the retrieved chunks, the history and the answers are.
 
 To cut the cost per question:
 
 - Lower `TOP_K` from 4 to 3 (about 25% fewer prompt tokens, slightly less context for the model).
 - Lower `MAX_OUTPUT_TOKENS` in `src/services/ai.ts` (768 by default); output tokens are the most expensive kind.
 - Trim `MAX_HISTORY_TURNS` / `MAX_HISTORY_CHARS` in `src/services/ai.ts` if follow-up questions are rare on your site.
-- Swap `CHAT_MODEL` for a cheaper model from the Workers AI catalog; the response parser accepts both Llama-style and OpenAI-style outputs.
+- Put a cheaper model first in `CHAT_MODELS` (e.g. `@cf/zai-org/glm-4.7-flash`: cheaper input, pricier output); the response parser accepts both Llama-style and OpenAI-style outputs.
 
 ## Limitations and roadmap
 

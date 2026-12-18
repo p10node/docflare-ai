@@ -59,8 +59,12 @@ INDEX_BATCH_SIZE = "3"
 TOP_K = "4"
 # Rerank the 20 best vector matches with @cf/baai/bge-reranker-base before picking TOP_K ("false" to disable).
 RERANK = "true"
+# Chat models, comma-separated, tried in order. When Cloudflare retires the first one (AiError 5028), the
+# next one answers and the Worker logs `chat.model_unavailable`: replace the retired id here and deploy.
+# Every call sends `chat_template_kwargs.enable_thinking = false` (Gemma 4 / GLM think by default otherwise).
+CHAT_MODELS = "@cf/google/gemma-4-26b-a4b-it,@cf/zai-org/glm-4.7-flash"
 # Max answered questions per site in any rolling 24 hours ("0" = unlimited). Every site shares one
-# Workers AI quota (~120-280 answers/day on the Free plan); this keeps one site from using it all.
+# Workers AI quota (~180-400 answers/day on the Free plan); this keeps one site from using it all.
 DAILY_CHAT_LIMIT = "250"
 # Days of chat log (queries table) to keep; older rows are deleted hourly ("0" = keep forever).
 QUERY_RETENTION_DAYS = "90"

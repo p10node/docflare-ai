@@ -47,7 +47,12 @@ Liveness probe.
 {
   "ok": true,
   "service": "docflare-ai",
-  "models": { "embedding": "@cf/baai/bge-m3", "chat": "@cf/meta/llama-3.1-8b-instruct-fp8" },
+  "models": {
+    "embedding": "@cf/baai/bge-m3",
+    "chat": "@cf/google/gemma-4-26b-a4b-it",
+    "chatFallbacks": ["@cf/zai-org/glm-4.7-flash"],
+    "rerank": "@cf/baai/bge-reranker-base"
+  },
   "time": "2026-10-07T09:00:00.000Z"
 }
 ```

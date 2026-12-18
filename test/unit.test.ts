@@ -3,14 +3,20 @@
  * Run with `bun test`. Everything that needs Workers bindings (AI, Vectorize, D1) is exercised via
  * `wrangler dev` instead. Bun ships a native HTMLRewriter, so page extraction is covered here.
  */
-import { describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import {
+  AiRateLimitError,
+  DEFAULT_CHAT_MODELS,
   applyRerank,
   buildRagMessages,
+  generateAnswer,
+  generateAnswerStream,
+  isModelUnavailableError,
   iterateWorkersAiTokens,
   LANGUAGE_REMINDER,
   outputText,
   rerankChunks,
+  resetUnavailableChatModels,
   textToWorkersAiStream,
   toSources,
 } from '../src/services/ai';
@@ -416,5 +422,107 @@ describe('Workers AI output parsing', () => {
 
   test('textToWorkersAiStream round-trips through iterateWorkersAiTokens', async () => {
     expect(await collect(textToWorkersAiStream('plain answer'))).toEqual(['plain answer']);
+  });
+});
+
+describe('chat generation', () => {
+  const PRIMARY = DEFAULT_CHAT_MODELS[0]!;
+  const FALLBACK = DEFAULT_CHAT_MODELS[1]!;
+  const messages = [{ role: 'user', content: 'How do I deploy?' }];
+  const retired = (model: string) => {
+    const err = new Error(`5028: ${model} was deprecated on 2026-11-20. See the model catalog for alternatives.`);
+    err.name = 'AiError';
+    return err;
+  };
+  /** AI double that records every call and answers in the OpenAI shape unless `fail` says otherwise. */
+  const recorder = (fail: (model: string) => Error | undefined = () => undefined) => {
+    const calls: Array<{ model: string; inputs: Record<string, unknown> }> = [];
+    const ai = {
+      async run(model: string, inputs: Record<string, unknown>) {
+        calls.push({ model, inputs });
+        const err = fail(model);
+        if (err) throw err;
+        return { choices: [{ message: { content: ` answer from ${model} ` } }] };
+      },
+    } as unknown as Ai;
+    return { ai, calls };
+  };
+
+  beforeEach(() => resetUnavailableChatModels());
+
+  test('defaults to Gemma 4 with GLM 4.7 Flash as fallback; no retired Llama model', () => {
+    expect(DEFAULT_CHAT_MODELS).toEqual(['@cf/google/gemma-4-26b-a4b-it', '@cf/zai-org/glm-4.7-flash']);
+  });
+
+  test('asks the first model with thinking off and returns the trimmed answer', async () => {
+    const { ai, calls } = recorder();
+    expect(await generateAnswer(ai, messages)).toBe(`answer from ${PRIMARY}`);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.model).toBe(PRIMARY);
+    expect(calls[0]!.inputs).toEqual({
+      messages,
+      max_tokens: 768,
+      temperature: 0.2,
+      chat_template_kwargs: { enable_thinking: false },
+    });
+  });
+
+  test('a retired model (5028) falls through to the next one and is skipped from then on', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { ai, calls } = recorder((model) => (model === PRIMARY ? retired(model) : undefined));
+      expect(await generateAnswer(ai, messages)).toBe(`answer from ${FALLBACK}`);
+      expect(calls.map((c) => c.model)).toEqual([PRIMARY, FALLBACK]);
+      expect(String(warn.mock.calls[0]?.[0])).toContain('chat.model_unavailable');
+
+      expect(await generateAnswer(ai, messages)).toBe(`answer from ${FALLBACK}`);
+      expect(calls.map((c) => c.model)).toEqual([PRIMARY, FALLBACK, FALLBACK]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('the streaming path falls back the same way and asks for a stream', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { ai, calls } = recorder((model) => (model === 'a' ? retired(model) : undefined));
+      const stream = await generateAnswerStream(ai, messages, ['a', 'b']);
+      const tokens: string[] = [];
+      for await (const t of iterateWorkersAiTokens(stream)) tokens.push(t);
+      expect(tokens.join('')).toBe('answer from b');
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b']);
+      expect(calls[1]!.inputs.stream).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('other errors are not retried on another model', async () => {
+    const limited = recorder(() => new Error('3040: Capacity temporarily exceeded, rate limited'));
+    await expect(generateAnswer(limited.ai, messages, ['a', 'b'])).rejects.toBeInstanceOf(AiRateLimitError);
+    expect(limited.calls).toHaveLength(1);
+
+    const badInput = recorder(() => Object.assign(new Error('5006: invalid input'), { name: 'AiError' }));
+    await expect(generateAnswer(badInput.ai, messages, ['a', 'b'])).rejects.toThrow('5006');
+    expect(badInput.calls).toHaveLength(1);
+  });
+
+  test('when every model is retired the last error surfaces, and a later call tries them all again', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { ai, calls } = recorder((model) => retired(model));
+      await expect(generateAnswer(ai, messages, ['a', 'b'])).rejects.toThrow('5028: b');
+      await expect(generateAnswer(ai, messages, ['a', 'b'])).rejects.toThrow('5028: b');
+      expect(calls.map((c) => c.model)).toEqual(['a', 'b', 'a', 'b']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('isModelUnavailableError recognises retired and unknown models only', () => {
+    expect(isModelUnavailableError(new Error('5028: @cf/meta/llama-3.1-8b-instruct-fp8 was deprecated on 2026-11-20.'))).toBe(true);
+    expect(isModelUnavailableError(new Error('5007: No such model @cf/x/y or task'))).toBe(true);
+    expect(isModelUnavailableError(new Error('3040: Capacity temporarily exceeded'))).toBe(false);
+    expect(isModelUnavailableError(new Error('5006: Error: required properties at "/" are "messages"'))).toBe(false);
   });
 });

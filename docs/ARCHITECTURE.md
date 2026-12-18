@@ -136,7 +136,7 @@ Cloudflare Queues would be the "proper" tool but are not available on the Free p
 
 ### Chunking
 
-Chunks target ~350 tokens with ~40 tokens of overlap. bge-m3 reads up to 8k tokens, so this budget comes from retrieval quality (small, topic-focused chunks win) and prompt size (`TOP_K` chunks go to the LLM, the main Workers AI cost), not from the model window. Sizes are measured with `estimateTokens`, a cheap upper bound calibrated on BERT WordPiece counts (≈4.5 ASCII letters per token, ≈0.7 punctuation characters per token, one token per non-ASCII character); bge-m3 and Llama tokenize accented and CJK text more efficiently, so those chunks come out somewhat shorter, never longer. A fixed characters-per-token ratio does not work across scripts: Vietnamese runs at 2.3-3 characters per token under WordPiece, and with the earlier 512-token bge-small model 1,800-character chunks were silently truncated.
+Chunks target ~350 tokens with ~40 tokens of overlap. bge-m3 reads up to 8k tokens, so this budget comes from retrieval quality (small, topic-focused chunks win) and prompt size (`TOP_K` chunks go to the LLM, the main Workers AI cost), not from the model window. Sizes are measured with `estimateTokens`, a cheap upper bound calibrated on BERT WordPiece counts (≈4.5 ASCII letters per token, ≈0.7 punctuation characters per token, one token per non-ASCII character); bge-m3 and the chat models' tokenizers handle accented and CJK text more efficiently, so those chunks come out somewhat shorter, never longer. A fixed characters-per-token ratio does not work across scripts: Vietnamese runs at 2.3-3 characters per token under WordPiece, and with the earlier 512-token bge-small model 1,800-character chunks were silently truncated.
 
 Text is split into paragraphs and sentences; units are greedily packed into a chunk, and the trailing sentences of each chunk are carried into the next one as overlap. A heading line (`## …`) starts a new chunk (without overlap) as soon as the current chunk holds `SECTION_MIN_TOKENS` (80), so a chunk rarely mixes unrelated sections of a landing page. Oversized units (long code blocks) are hard-split. The page title and meta description are prepended to the embedding input with their own token caps (40 / 80), so they add context without drowning out the chunk text (and inputs stay under 512 tokens should you switch back to a smaller BGE model).
 
@@ -165,7 +165,7 @@ sequenceDiagram
     alt no chunks
         W-->>U: canned "not found" answer (LLM skipped, no neurons spent)
     else chunks found
-        W->>AI: llama-3.1-8b-instruct-fp8 (system prompt + numbered context + history + question, stream)
+        W->>AI: gemma-4-26b-a4b-it, thinking off (system prompt + context + history + question, stream)
         AI-->>W: SSE tokens
         W-->>U: SSE: meta{id, sources} → token{text}… → done
     end
@@ -227,11 +227,11 @@ The full answer is accumulated while streaming and written to D1 after the strea
 
 ## Observability
 
-Structured JSON lines are logged for batches (`index.batch`), page failures (`index.page_failed`), rate limits (`index.rate_limited`), chat log retention (`queries.pruned`), interrupted answers (`chat.stream_failed`), Workers AI errors (`ai_error`) and unhandled errors. With `[observability] enabled = true` they are visible in the Cloudflare dashboard's Workers Logs. `GET /api/sites/:siteId/status` exposes queue counts, and the `queries` table is the analytics source for "what are people asking".
+Structured JSON lines are logged for batches (`index.batch`), page failures (`index.page_failed`), rate limits (`index.rate_limited`), chat log retention (`queries.pruned`), interrupted answers (`chat.stream_failed`), retired or unknown chat models (`chat.model_unavailable`: the next `CHAT_MODELS` entry answered; replace the retired one), Workers AI errors (`ai_error`) and unhandled errors. With `[observability] enabled = true` they are visible in the Cloudflare dashboard's Workers Logs. `GET /api/sites/:siteId/status` exposes queue counts, and the `queries` table is the analytics source for "what are people asking".
 
 ## Extension points
 
-- **Models**: change `EMBEDDING_MODEL` / `CHAT_MODEL` in `src/services/ai.ts`. A different embedding size needs a new Vectorize index with matching dimensions.
+- **Models**: chat models are the `CHAT_MODELS` var (tried in order; a retired model falls through to the next). The embedding model is `EMBEDDING_MODEL` in `src/services/ai.ts`; a different embedding size needs a new Vectorize index with matching dimensions.
 - **Retrieval**: `TOP_K` / `RERANK` vars; swap `RERANK_MODEL` in `src/services/ai.ts`, or add hybrid keyword search (D1 FTS5) next to `searchChunks` in `src/index.ts`.
 - **Ingestion**: `registerSite` accepts any URL list; add Markdown/`llms.txt` sources by extending `fetchSitemapUrls` or writing a second enqueue path.
 - **Private docs**: gate `/api/chat` behind your own auth (e.g. Cloudflare Access JWT) in a Hono middleware.
